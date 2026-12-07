@@ -186,7 +186,7 @@ pub(crate) mod external {
             committer::CommitTransactionDetails,
             scheduler_messages::MaxAge,
             transaction_scheduler::receive_and_buffer::{
-                PacketHandlingError, translate_to_runtime_view,
+                PacketHandlingError, contains_blacklisted_account, translate_to_runtime_view,
             },
         },
         agave_scheduler_bindings::{
@@ -200,12 +200,15 @@ pub(crate) mod external {
             transaction_ptr::{TransactionPtr, TransactionPtrBatch},
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
+        ahash::HashSet,
         arrayvec::ArrayVec,
         solana_accounts_db::account_locks::TransactionAccountLockLimits,
         solana_cost_model::cost_model::CostModel,
+        solana_pubkey::Pubkey,
         solana_runtime::{bank::Bank, bank_forks::SharableBanks},
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-        std::num::NonZeroUsize,
+        solana_svm_transaction::svm_message::SVMMessage,
+        std::{num::NonZeroUsize, sync::Arc},
     };
 
     #[derive(Debug, Error)]
@@ -224,6 +227,7 @@ pub(crate) mod external {
         shared_leader_state: SharedLeaderState,
         sharable_banks: SharableBanks,
         metrics: Arc<ConsumeWorkerMetrics>,
+        blacklisted_accounts: Arc<HashSet<Pubkey>>,
     }
 
     type Tx = RuntimeTransaction<ResolvedTransactionView<TransactionPtr>>;
@@ -242,6 +246,7 @@ pub(crate) mod external {
             allocator: rts_alloc::Allocator,
             shared_leader_state: SharedLeaderState,
             sharable_banks: SharableBanks,
+            blacklisted_accounts: Arc<HashSet<Pubkey>>,
         ) -> Self {
             Self {
                 exit,
@@ -250,6 +255,7 @@ pub(crate) mod external {
                 shared_leader_state,
                 sharable_banks,
                 metrics: Arc::new(ConsumeWorkerMetrics::new()),
+                blacklisted_accounts,
             }
         }
 
@@ -370,6 +376,18 @@ pub(crate) mod external {
                     )
                     .map(|response| (true, response));
             };
+            if !simulate
+                && (message.flags & execution_message_flags::ALL_OR_NOTHING != 0)
+                && !leader_state.atomic_batches_enabled()
+            {
+                return self
+                    .return_not_included_with_reason(
+                        message,
+                        not_included_reasons::BANK_NOT_AVAILABLE,
+                        0,
+                    )
+                    .map(|response| (true, response));
+            }
 
             let bank = leader_state
                 .working_bank()
@@ -392,7 +410,7 @@ pub(crate) mod external {
                     &self.allocator,
                 )
             };
-            let (translation_results, transactions, max_ages) = Self::translate_transaction_batch(
+            let (translation_results, transactions, max_ages) = self.translate_transaction_batch(
                 &batch,
                 bank,
                 !self
@@ -577,6 +595,7 @@ pub(crate) mod external {
 
         /// Translate batch of transactions into usable
         fn translate_transaction_batch(
+            &self,
             batch: &TransactionPtrBatch,
             bank: &Bank,
             enable_implicit_read_locks: bool,
@@ -596,6 +615,7 @@ pub(crate) mod external {
                     bank,
                     transaction_account_lock_limits,
                     enable_implicit_read_locks,
+                    &self.blacklisted_accounts,
                 ) {
                     Ok((tx, max_age)) => {
                         transactions.push(tx);
@@ -614,6 +634,7 @@ pub(crate) mod external {
             bank: &Bank,
             transaction_account_lock_limits: TransactionAccountLockLimits,
             enable_implicit_read_locks: bool,
+            blacklisted_accounts: &HashSet<Pubkey>,
         ) -> Result<(Tx, MaxAge), PacketHandlingError> {
             translate_to_runtime_view(
                 transaction_ptr,
@@ -621,14 +642,18 @@ pub(crate) mod external {
                 transaction_account_lock_limits,
                 enable_implicit_read_locks,
             )
-            .map(|(view, deactivation_slot)| {
-                (
+            .and_then(|(view, deactivation_slot)| {
+                if contains_blacklisted_account(view.account_keys().iter(), blacklisted_accounts) {
+                    return Err(PacketHandlingError::FilterKey);
+                }
+
+                Ok((
                     view,
                     MaxAge {
                         sanitized_epoch: bank.epoch(),
                         alt_invalidation_slot: deactivation_slot,
                     },
-                )
+                ))
             })
         }
 
@@ -763,13 +788,13 @@ pub(crate) mod external {
                 record_channels::{RecordReceiver, record_channels},
                 transaction_recorder::TransactionRecorder,
             },
-            solana_pubkey::Pubkey,
-            solana_runtime::bank_forks::BankForks,
+            solana_runtime::{bank_forks::BankForks, genesis_utils},
             solana_signer::Signer,
             solana_system_transaction::transfer,
             solana_transaction::TransactionError,
             std::{
                 assert_matches,
+                ptr::NonNull,
                 sync::{RwLock, atomic::AtomicBool},
             },
             test_case::test_case,
@@ -973,6 +998,7 @@ pub(crate) mod external {
                 agave_worker.allocator,
                 shared_leader_state.clone(),
                 bank_forks.read().unwrap().sharable_banks(),
+                Arc::new(ahash::HashSet::default()),
             );
 
             ExternalTestFrame {
@@ -1261,6 +1287,131 @@ pub(crate) mod external {
             );
         }
 
+        #[test_case(true; "test_translate_transaction_blacklisted_account")]
+        #[test_case(false; "test_translate_transaction_non_blacklisted_account")]
+        fn test_translate_transaction_filter_keys(blacklisted: bool) {
+            let genesis = genesis_utils::create_genesis_config(1_000_000_000);
+            let bank = Bank::new_for_tests(&genesis.genesis_config);
+            let recipient = Pubkey::new_unique();
+            let tx = transfer(
+                &solana_keypair::Keypair::new(),
+                &recipient,
+                1,
+                bank.confirmed_last_blockhash(),
+            );
+            let serialized_tx = wincode::serialize(&tx).unwrap();
+            let transaction_ptr = unsafe {
+                TransactionPtr::from_raw_parts(
+                    NonNull::new(serialized_tx.as_ptr().cast_mut()).unwrap(),
+                    serialized_tx.len(),
+                )
+            };
+            let blacklisted_accounts = if blacklisted {
+                HashSet::from_iter([recipient])
+            } else {
+                HashSet::default()
+            };
+
+            let result = ExternalWorker::translate_transaction(
+                transaction_ptr,
+                &bank,
+                bank.get_transaction_account_lock_limits(),
+                !bank.feature_set.snapshot().loaderv3_programdata_size_floor,
+                &blacklisted_accounts,
+            );
+
+            if blacklisted {
+                assert!(matches!(result, Err(PacketHandlingError::FilterKey)));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+
+        // An external scheduler doesn't know about implicit locks, so the worker's bank lock is what
+        // stops a transaction from running alongside a writer of its ProgramData address.
+        #[test_case::test_case(false, false, true; "root_inactive_keeps_lock")]
+        #[test_case::test_case(false, true, true; "working_active_root_inactive_keeps_lock")]
+        #[test_case::test_case(true, true, false; "root_active_drops_lock")]
+        fn test_run_execute_implicit_programdata_lock(
+            root_active: bool,
+            working_active: bool,
+            expect_lock: bool,
+        ) {
+            let feature_id = agave_feature_set::loaderv3_programdata_size_floor::id();
+            let mut test_frame = if root_active {
+                setup_external_test_frame()
+            } else {
+                setup_external_test_frame_disable_features(&[feature_id])
+            };
+            if working_active && !root_active {
+                let mut working_bank = Bank::new_from_parent(
+                    test_frame.bank.clone(),
+                    SlotLeader::new_unique(),
+                    test_frame.bank.slot() + 1,
+                );
+                working_bank.activate_feature(&feature_id);
+                test_frame.bank = test_frame
+                    .bank_forks
+                    .write()
+                    .unwrap()
+                    .insert(working_bank)
+                    .clone_without_scheduler();
+            }
+            let floor_active =
+                |bank: &Bank| bank.feature_set.snapshot().loaderv3_programdata_size_floor;
+            assert_eq!(
+                floor_active(&test_frame.bank_forks.read().unwrap().root_bank()),
+                root_active,
+            );
+            assert_eq!(floor_active(&test_frame.bank), working_active);
+            test_frame.enable_execution();
+
+            let program = Pubkey::new_unique();
+            let programdata = Pubkey::find_program_address(
+                &[program.as_ref()],
+                &solana_sdk_ids::bpf_loader_upgradeable::id(),
+            )
+            .0;
+            let writer = RuntimeTransaction::from_transaction_for_tests(transfer(
+                &solana_keypair::Keypair::new(),
+                &programdata,
+                1,
+                solana_hash::Hash::default(),
+            ));
+            let bank = test_frame.bank.clone();
+            let writer_batch = bank.prepare_sanitized_batch(std::slice::from_ref(&writer));
+            assert_eq!(writer_batch.lock_results()[0], Ok(()));
+
+            let batch = test_frame.allocate_batch(&[wincode::serialize(&transfer(
+                &test_frame.mint_keypair,
+                &program,
+                1,
+                test_frame.bank.confirmed_last_blockhash(),
+            ))
+            .unwrap()]);
+            test_frame.send_message(PackToExecutionWorkerMessage {
+                flags: 0,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            });
+            test_frame.iterate().unwrap();
+            let response = test_frame.recv_response();
+            assert_eq!(response.processed_code, processed_codes::PROCESSED);
+            let responses = test_frame.execution_responses(&response.responses);
+            assert_eq!(responses.len(), 1);
+            assert_eq!(
+                responses[0].not_included_reason,
+                if expect_lock {
+                    not_included_reasons::ACCOUNT_IN_USE
+                } else {
+                    not_included_reasons::NONE
+                },
+            );
+
+            drop(writer_batch);
+            test_frame.free_batch(batch);
+        }
+
         #[test]
         fn test_run_invalid_message() {
             let mut test_frame = setup_external_test_frame();
@@ -1537,6 +1688,7 @@ pub(crate) mod external {
                 agave_session.allocator,
                 test_frame.shared_leader_state.clone(),
                 test_frame.bank_forks.read().unwrap().sharable_banks(),
+                Arc::new(ahash::HashSet::default()),
             );
 
             client_session
@@ -1594,6 +1746,7 @@ pub(crate) mod external {
                     rts_alloc::Allocator::join_from_existing(&test_frame.allocator).unwrap(),
                     test_frame.shared_leader_state.clone(),
                     test_frame.bank_forks.read().unwrap().sharable_banks(),
+                    Arc::new(ahash::HashSet::default()),
                 )
             };
             let mut first_worker = make_worker();

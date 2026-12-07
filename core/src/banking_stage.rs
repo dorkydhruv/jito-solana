@@ -22,6 +22,7 @@ use {
         jemalloc::{Arena, DisableThreadTcacheOnDrop},
     },
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
+    ahash::HashSet as AHashSet,
     crossbeam_channel::{Receiver, Sender, bounded},
     futures::{StreamExt, stream::FuturesUnordered},
     solana_perf::packet::{BytesPacket, bytes::Bytes},
@@ -421,6 +422,7 @@ mod external {
                 simulate_workers,
             }: AgaveSession,
         ) -> Result<Vec<JoinHandle<()>>, ()> {
+            let filter_keys = Arc::new(self.filter_keys.iter().copied().collect::<AHashSet<_>>());
             info!("Spawning external scheduler");
 
             static_assertions::const_assert!(
@@ -457,6 +459,7 @@ mod external {
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
+                    filter_keys.clone(),
                 );
 
                 worker_metrics.push(consume_worker.metrics_handle());
@@ -496,6 +499,7 @@ mod external {
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
+                    filter_keys.clone(),
                 );
 
                 worker_metrics.push(consume_worker.metrics_handle());
@@ -531,6 +535,7 @@ mod external {
                     allocator,
                     self.poh_recorder.read().unwrap().shared_leader_state(),
                     self.bank_forks.read().unwrap().sharable_banks(),
+                    filter_keys.clone(),
                 );
 
                 threads.push(
@@ -662,7 +667,9 @@ mod tests {
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer,
         solana_system_transaction as system_transaction,
-        solana_transaction::{Transaction, sanitized::SanitizedTransaction},
+        solana_transaction::{
+            Transaction, sanitized::SanitizedTransaction, versioned::VersionedTransaction,
+        },
         std::{
             assert_matches,
             thread::sleep,
@@ -1024,23 +1031,32 @@ mod tests {
         let pubkey2 = solana_pubkey::new_rand();
 
         let txs = vec![
-            system_transaction::transfer(&mint_keypair, &pubkey, 1, genesis_config.hash()).into(),
-            system_transaction::transfer(&keypair2, &pubkey2, 1, genesis_config.hash()).into(),
+            VersionedTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &pubkey,
+                1,
+                genesis_config.hash(),
+            )),
+            VersionedTransaction::from(system_transaction::transfer(
+                &keypair2,
+                &pubkey2,
+                1,
+                genesis_config.hash(),
+            )),
         ];
 
-        let summary = recorder.record_transactions(bank.bank_id(), txs.clone());
+        let summary = recorder.record_transactions(bank.bank_id(), txs.clone(), true);
         assert!(summary.result.is_ok());
-        assert_eq!(
-            record_receiver.try_recv().unwrap().transactions,
-            txs.clone()
-        );
+        let record = record_receiver.try_recv().unwrap();
+        assert_eq!(record.transactions.as_slice(), txs.as_slice());
+        assert!(record.reschedule_on_sad_handover);
         assert!(record_receiver.try_recv().is_err());
 
         // Once bank is set to a new bank (next bank id in record_transactions),
         // record_transactions should throw MaxHeightReached
         let next_bank_id = bank.bank_id_generator().next();
         let RecordTransactionsSummary { result, .. } =
-            recorder.record_transactions(next_bank_id, txs);
+            recorder.record_transactions(next_bank_id, txs, true);
         assert_matches!(result, Err(PohRecorderError::MaxHeightReached));
         // Should receive nothing from PohRecorder b/c record failed
         assert!(record_receiver.try_recv().is_err());

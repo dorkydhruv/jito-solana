@@ -64,6 +64,8 @@ impl DecisionMaker {
 
         if let Some(working_bank) = state.working_bank() {
             BufferedPacketsDecision::Consume(working_bank.clone())
+        } else if state.bank_slot().is_some() {
+            BufferedPacketsDecision::Hold
         } else if self.migration_status.is_alpenglow_enabled() {
             self.make_decision_alpenglow(&state, now)
         } else {

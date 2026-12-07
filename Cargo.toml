@@ -44,6 +44,9 @@ members = [
     "install",
     "io-uring",
     "jemalloc",
+    "jito-builder",
+    "jito-protos",
+    "jito-tip-router-snapshot-service",
     "keygen",
     "lattice-hash",
     "leader-schedule",
@@ -78,6 +81,7 @@ members = [
     "random",
     "rayon-threadlimit",
     "rbpf-cli",
+    "rdtsc",
     "remote-wallet",
     "reserved-account-keys",
     "rpc",
@@ -106,6 +110,7 @@ members = [
     "svm-type-overrides",
     "syscalls",
     "test-validator",
+    "tip-manager",
     "tls-utils",
     "tokens",
     "tpu-client",
@@ -156,6 +161,7 @@ end-user = ["agave-install", "solana", "solana-keygen"]
 val-op = [
     "agave-validator",
     "agave-watchtower",
+    "jito-builder",
     "solana-gossip",
     "solana-genesis",
     "solana-faucet",
@@ -241,6 +247,7 @@ aya = "0.16.0"
 aya-ebpf = "0.3.0"
 base64 = "0.23.1"
 bencher = "0.1.5"
+bincode = "1.3.3"
 bip39 = { version = "2.2.2", features = ["all-languages"] }
 bitflags = { version = "2.13.2" }
 bitvec = { version = "1.1.1", features = ["serde"] }
@@ -293,6 +300,9 @@ itertools = "0.15.0"
 jemalloc-ctl = { package = "tikv-jemalloc-ctl", version = "0.6.0", features = ["stats"] }
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.6.0" }
 jemallocator = { package = "tikv-jemallocator", version = "0.6.0", features = ["unprefixed_malloc_on_supported_platforms", "stats"] }
+jito-builder = { path = "jito-builder", version = "=5.0.0-alpha.1" }
+jito-protos = { path = "jito-protos", version = "=5.0.0-alpha.1" }
+jito-tip-router-snapshot-service = { path = "jito-tip-router-snapshot-service", version = "=5.0.0-alpha.1" }
 json5 = "1.3.7"
 jsonrpc-core = "18.0.0"
 jsonrpc-core-client = "18.0.0"
@@ -322,6 +332,7 @@ pickledb = { version = "0.5.1", default-features = false }
 predicates = "3.1"
 pretty-hex = "0.4.2"
 pretty_assertions = "1.4.1"
+prio-graph = "0.3.0"
 proptest = "1.11"
 prost = "0.14.6"
 prost-types = "0.14.6"
@@ -333,6 +344,7 @@ quinn-proto = { package = "anza-quinn-proto", version = "=0.11.19-vendor.1" }
 rand = "0.9.4"
 rand_chacha = "0.9.0"
 rayon = "1.12.0"
+rdtsc = { path = "rdtsc", version = "=5.0.0-alpha.1" }
 reed-solomon-erasure = "6.0.0"
 regex = "1.13.1"
 reqwest = { version = "0.12.28", default-features = false }
@@ -347,7 +359,7 @@ semver = "1.0.28"
 seqlock = "0.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 serial_test = "4.0.1"
 shaq = { version = "5.1.1" }
@@ -562,6 +574,7 @@ tarpc = "0.38.0"
 tempfile = "3.27.0"
 test-case = "3.4.1"
 thiserror = "2.0.21"
+tip-manager = { path = "tip-manager", version = "=5.0.0-alpha.1" }
 tokio = "1.53.3"
 tokio-stream = "0.1.19"
 tokio-tungstenite = "0.28.0"
@@ -628,6 +641,7 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+tonic = { git = "https://github.com/jito-foundation/grpc-rust.git", rev = "a545ddc4cde802ad40c6b1b5db716f650b9f4b54" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }

@@ -34,7 +34,9 @@ use {
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
     solana_poh::{
-        poh_recorder::{GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError},
+        poh_recorder::{
+            GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError, Record,
+        },
         record_channels::RecordReceiver,
     },
     solana_pubkey::Pubkey,
@@ -316,7 +318,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
         let mut w_poh_recorder = ctx.poh_recorder.write().unwrap();
         w_poh_recorder.enable_alpenglow();
     }
-    reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), &ctx);
+    reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), &ctx, false);
 
     while !ctx.exit.load(Ordering::Relaxed) {
         // Check if set-identity was called at each leader window start
@@ -414,7 +416,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
 }
 
 /// Resets poh recorder
-fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext) {
+fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext, preserve_replacement_slot: bool) {
     trace!("{}: resetting poh to {}", ctx.my_pubkey, bank.slot());
     assert!(ctx.record_receiver.is_shutdown() && ctx.record_receiver.is_safe_to_restart());
     let next_leader_slot = ctx.leader_schedule_cache.next_leader_slot(
@@ -425,10 +427,12 @@ fn reset_poh_recorder(bank: &Arc<Bank>, ctx: &LeaderContext) {
         GRACE_TICKS_FACTOR * MAX_GRACE_SLOTS,
     );
 
-    ctx.poh_recorder
-        .write()
-        .unwrap()
-        .reset(bank.clone(), next_leader_slot);
+    let mut poh_recorder = ctx.poh_recorder.write().unwrap();
+    if preserve_replacement_slot {
+        poh_recorder.reset_for_bank_replacement(bank.clone(), next_leader_slot);
+    } else {
+        poh_recorder.reset(bank.clone(), next_leader_slot);
+    }
 }
 
 fn refresh_next_leader_slot(ctx: &LeaderContext) {
@@ -611,6 +615,7 @@ fn produce_first_slot(
         slot,
         parent_block.slot,
         Some(parent_block.block_id),
+        !fast_leader_handover,
         *block_timer,
         /* entry_bytes_consumed */ 0,
     )
@@ -642,6 +647,7 @@ fn produce_intra_window_slot(
         slot,
         slot - 1,
         None,
+        true,
         *block_timer,
         /* entry_bytes_consumed */ 0,
     )
@@ -755,6 +761,26 @@ fn produce_window(
     Ok(())
 }
 
+/// Transactions recorded into an optimistic leader bank before ParentReady.
+#[derive(Default)]
+struct AccumulatedTxs {
+    /// Every recorded transaction. Sad handover purges their transaction history.
+    recorded: Vec<VersionedTransaction>,
+    /// Whether sad handover reschedules the `recorded` transaction at the same index against the
+    /// recreated bank.
+    reschedulable: Vec<bool>,
+}
+
+impl AccumulatedTxs {
+    fn extend(&mut self, record: &Record) {
+        self.recorded.extend(record.transactions.iter().cloned());
+        self.reschedulable.extend(std::iter::repeat_n(
+            record.reschedule_on_sad_handover,
+            record.transactions.len(),
+        ));
+    }
+}
+
 /// Records incoming transactions until we reach the block timeout.
 /// Afterwards:
 /// - Shutdown the record receiver
@@ -771,7 +797,7 @@ fn record_and_complete_block(
     block_timer: &mut Instant,
     block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
-    let mut accumulated_txs = vec![];
+    let mut accumulated_txs = AccumulatedTxs::default();
     let mut records_shutdown = false;
     let window_has_moved_on = loop {
         if ctx.exit.load(Ordering::Relaxed) {
@@ -831,7 +857,7 @@ fn record_and_complete_block(
                 ctx.record_receiver.on_received_record();
 
                 if optimistic_parent.is_some() {
-                    accumulated_txs.extend(record.transactions.iter().cloned());
+                    accumulated_txs.extend(&record);
                 }
 
                 ctx.poh_recorder.write().unwrap().record(
@@ -957,7 +983,7 @@ fn process_parent_ready(
     info: LeaderWindowInfo,
     bank_slot: Slot,
     optimistic_parent: &mut Option<Block>,
-    accumulated_txs: &mut Vec<VersionedTransaction>,
+    accumulated_txs: &mut AccumulatedTxs,
     block_timer: &mut Instant,
     records_shutdown: &mut bool,
 ) -> Result<bool, PohRecorderError> {
@@ -1013,7 +1039,7 @@ fn abort_working_bank(ctx: &mut LeaderContext, slot: Slot) -> Result<(), BankFor
         .unwrap_or_else(|| ctx.bank_forks.read().unwrap().root_bank());
     bank.quiesce_transaction_execution();
     ctx.bank_forks_controller.clear_bank(slot)?;
-    reset_poh_recorder(&reset_bank, ctx);
+    reset_poh_recorder(&reset_bank, ctx, false);
     Ok(())
 }
 
@@ -1050,11 +1076,17 @@ fn handle_parent_ready(
     slot_metrics: &mut SlotMetrics,
     leader_window_info: LeaderWindowInfo,
     optimistic_parent_block: Block,
-    mut accumulated_txs: Vec<VersionedTransaction>,
+    mut accumulated_txs: AccumulatedTxs,
     block_timer: &mut Instant,
 ) -> Result<Option<Arc<Bank>>, PohRecorderError> {
     if leader_window_info.parent_block == optimistic_parent_block {
         // Happy path: optimistic parent matches the one from ParentReady
+        ctx.poh_recorder
+            .read()
+            .unwrap()
+            .shared_leader_state()
+            .load()
+            .enable_atomic_batches();
         return Ok(None);
     }
 
@@ -1096,13 +1128,18 @@ fn handle_parent_ready(
             new_parent_slot,
         ))?;
     let cleared_bank_id = bank.bank_id();
+    ctx.poh_recorder.write().unwrap().set_bank_replacement();
     bank.quiesce_transaction_execution();
     let entry_bytes_consumed = bank.entry_bytes_budget().consumed();
     ctx.bank_forks_controller
         .clear_bank(slot)
         .map_err(|_| PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot))?;
-    ctx.poh_recorder.write().unwrap().clear_bank(true);
-    let accumulated_txs = Arc::new(accumulated_txs);
+    ctx.poh_recorder.write().unwrap().clear_bank(false);
+    let AccumulatedTxs {
+        recorded: recorded_txs,
+        reschedulable,
+    } = accumulated_txs;
+    let recorded_txs = Arc::new(recorded_txs);
 
     if let Some(transaction_status_sender) = &ctx.transaction_status_sender {
         // TSS processes the prefix writes, this purge, and the rescheduled suffix writes in
@@ -1111,10 +1148,13 @@ fn handle_parent_ready(
             .send_purge_transaction_history_for_slot(
                 slot,
                 TransactionHistoryPurgeSource::LeaderWindow,
-                TransactionHistoryPurgeInput::Leader(Arc::clone(&accumulated_txs)),
+                TransactionHistoryPurgeInput::Leader(Arc::clone(&recorded_txs)),
                 /*wait_until_finished:*/ false,
             )
-            .map_err(|err| PohRecorderError::PurgeTransactionHistory(slot, err))?;
+            .map_err(|err| {
+                reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), ctx, false);
+                PohRecorderError::PurgeTransactionHistory(slot, err)
+            })?;
     }
 
     if let Some(sender) = &ctx.entry_notification_sender
@@ -1135,16 +1175,22 @@ fn handle_parent_ready(
         slot,
         new_parent_slot,
         Some(new_parent_block_id),
+        true,
         *block_timer,
         entry_bytes_consumed,
     )
-    .map_err(|_| PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot))?;
+    .map_err(|_| {
+        reset_poh_recorder(&ctx.bank_forks.read().unwrap().working_bank(), ctx, false);
+        PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot)
+    })?;
     update_leader_window_clock(ctx, slot, *block_timer);
 
     // Re-inject accumulated transactions back to banking stage for rescheduling
-    let packets: Vec<BytesPacket> = accumulated_txs
+    let packets: Vec<BytesPacket> = recorded_txs
         .iter()
-        .filter_map(|tx| {
+        .zip(reschedulable)
+        .filter(|(_, reschedulable)| *reschedulable)
+        .filter_map(|(tx, _)| {
             let serialized = wincode::serialize(tx)
                 .inspect_err(|e| {
                     error!(
@@ -1189,17 +1235,18 @@ fn update_leader_window_clock(ctx: &LeaderContext, slot: Slot, started_at: Insta
 /// Shut down record intake and synchronously process all already-reserved records.
 ///
 /// When `accumulated_txs` is provided, the drained transactions are retained so
-/// sad handover can reschedule them against the recreated bank.
+/// sad handover can purge their transaction history and reschedule the reschedulable
+/// ones against the recreated bank.
 fn shutdown_and_drain_record_receiver(
     poh_recorder: &RwLock<PohRecorder>,
     record_receiver: &mut RecordReceiver,
-    mut accumulated_txs: Option<&mut Vec<VersionedTransaction>>,
+    mut accumulated_txs: Option<&mut AccumulatedTxs>,
 ) -> Result<(), PohRecorderError> {
     record_receiver.shutdown();
 
     for record in record_receiver.drain_after_shutdown() {
         if let Some(accumulated_txs) = accumulated_txs.as_deref_mut() {
-            accumulated_txs.extend(record.transactions.iter().cloned());
+            accumulated_txs.extend(&record);
         }
 
         poh_recorder
@@ -1224,6 +1271,7 @@ fn start_leader_wait_for_parent_replay(
     slot: Slot,
     parent_slot: Slot,
     parent_block_id: Option<BlockId>,
+    atomic_batches_enabled: bool,
     block_timer: Instant,
     entry_bytes_consumed: u64,
 ) -> Result<Arc<Bank>, StartLeaderError> {
@@ -1260,6 +1308,7 @@ fn start_leader_wait_for_parent_replay(
             parent_slot,
             parent_block_id,
             entry_bytes_consumed,
+            atomic_batches_enabled,
         ) {
             Ok(()) => {
                 slot_delay_measure.stop();
@@ -1346,6 +1395,7 @@ fn maybe_start_leader(
     parent_slot: Slot,
     parent_block_id: Option<BlockId>,
     entry_bytes_consumed: u64,
+    atomic_batches_enabled: bool,
 ) -> Result<(), StartLeaderError> {
     if ctx.bank_forks.read().unwrap().get(slot).is_some() {
         slot_metrics.already_have_bank_count += 1;
@@ -1373,7 +1423,13 @@ fn maybe_start_leader(
     }
 
     // Create and insert the bank
-    create_and_insert_leader_bank(slot, parent_bank, entry_bytes_consumed, ctx)
+    create_and_insert_leader_bank(
+        slot,
+        parent_bank,
+        entry_bytes_consumed,
+        atomic_batches_enabled,
+        ctx,
+    )
 }
 
 /// Creates and inserts the leader bank `slot` of this window with
@@ -1382,6 +1438,7 @@ fn create_and_insert_leader_bank(
     slot: Slot,
     parent_bank: Arc<Bank>,
     entry_bytes_consumed: u64,
+    atomic_batches_enabled: bool,
     ctx: &mut LeaderContext,
 ) -> Result<(), StartLeaderError> {
     let parent_slot = parent_bank.slot();
@@ -1413,7 +1470,7 @@ fn create_and_insert_leader_bank(
     if ctx.poh_recorder.read().unwrap().start_bank_id() != parent_bank.bank_id() {
         // PoH must be based on the exact parent bank. Comparing slots is insufficient because
         // fast leader handover can switch between parent banks in the same slot.
-        reset_poh_recorder(&parent_bank, ctx);
+        reset_poh_recorder(&parent_bank, ctx, true);
     }
 
     // After potentially resetting, there should be no working bank.
@@ -1467,7 +1524,7 @@ fn create_and_insert_leader_bank(
         .poh_recorder
         .write()
         .unwrap()
-        .set_bank_and_send_slot_start(tpu_bank);
+        .set_bank_and_send_slot_start(tpu_bank, atomic_batches_enabled);
     if let Err(err) = send_result {
         abort_working_bank(ctx, slot)?;
         return Err(StartLeaderError::PohRecorder(err));
@@ -1496,7 +1553,7 @@ mod tests {
         solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
         solana_ledger::{blockstore::Blockstore, get_tmp_ledger_path_auto_delete},
         solana_poh::{
-            poh_recorder::{PohRecorder, Record, WorkingBankMessage},
+            poh_recorder::{PohRecorder, Record, SharedLeaderState, WorkingBankMessage},
             record_channels::{RecordSender, record_channels},
         },
         solana_poh_config::PohConfig,
@@ -1535,10 +1592,17 @@ mod tests {
 
     struct TestBankForksController {
         bank_forks: Arc<RwLock<BankForks>>,
+        shared_leader_state: Option<SharedLeaderState>,
     }
 
     impl BankForksController for TestBankForksController {
         fn insert_bank(&self, bank: Bank) -> Result<BankWithScheduler, BankForksControllerError> {
+            if let Some(shared_leader_state) = &self.shared_leader_state {
+                let leader_state = shared_leader_state.load();
+                assert!(leader_state.working_bank().is_none());
+                assert_eq!(leader_state.bank_slot(), Some(bank.slot()));
+                assert!(!leader_state.atomic_batches_enabled());
+            }
             Ok(self.bank_forks.write().unwrap().insert(bank))
         }
 
@@ -1552,6 +1616,12 @@ mod tests {
         }
 
         fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError> {
+            if let Some(shared_leader_state) = &self.shared_leader_state {
+                let leader_state = shared_leader_state.load();
+                assert!(leader_state.working_bank().is_none());
+                assert_eq!(leader_state.bank_slot(), Some(slot));
+                assert!(!leader_state.atomic_batches_enabled());
+            }
             let bank_to_clear = self.bank_forks.read().unwrap().get_with_scheduler(slot);
             if let Some(bank) = bank_to_clear {
                 let _ = bank.wait_for_completed_scheduler();
@@ -1564,7 +1634,10 @@ mod tests {
     fn test_bank_forks_controller(
         bank_forks: Arc<RwLock<BankForks>>,
     ) -> Arc<dyn BankForksController> {
-        Arc::new(TestBankForksController { bank_forks })
+        Arc::new(TestBankForksController {
+            bank_forks,
+            shared_leader_state: None,
+        })
     }
 
     struct TestFixture {
@@ -1761,6 +1834,15 @@ mod tests {
 
     #[test]
     fn test_leader_bank_skips_stale_identity_and_recovers() {
+        test_stale_identity_and_recovery(false);
+    }
+
+    #[test]
+    fn test_fast_leader_handover_skips_stale_identity_and_recovers() {
+        test_stale_identity_and_recovery(true);
+    }
+
+    fn test_stale_identity_and_recovery(fast_leader_handover: bool) {
         let old_identity = Pubkey::new_unique();
         let new_identity = Pubkey::new_unique();
         let parent_block_id = BlockId::new_unique();
@@ -1771,9 +1853,11 @@ mod tests {
             entry_receiver,
             ..
         } = fixture;
+        let shared_leader_state = ctx.poh_recorder.read().unwrap().shared_leader_state();
+        let initial_leader_state = shared_leader_state.load();
         // A window for the new identity can arrive before the loop refreshes its cached identity.
         let err = produce_window(
-            false,
+            fast_leader_handover,
             1,
             3,
             Block {
@@ -1799,6 +1883,10 @@ mod tests {
         assert!(ctx.record_receiver.is_shutdown());
         assert!(ctx.record_receiver.is_safe_to_restart());
         assert!(!ctx.exit.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(
+            &initial_leader_state,
+            &shared_leader_state.load()
+        ));
 
         // After refreshing the identity, a later window can still start a bank.
         ctx.my_pubkey = new_identity;
@@ -1832,10 +1920,11 @@ mod tests {
 
         let bank = start_leader_wait_for_parent_replay(
             &mut ctx,
-            &mut SlotMetrics::new(4, false),
+            &mut SlotMetrics::new(4, fast_leader_handover),
             4,
             0,
             Some(parent_block_id),
+            !fast_leader_handover,
             Instant::now(),
             0,
         )
@@ -1851,6 +1940,13 @@ mod tests {
             bank.bank_id()
         );
         assert!(!ctx.record_receiver.is_shutdown());
+        let leader_state = shared_leader_state.load();
+        assert_eq!(
+            leader_state.working_bank().unwrap().bank_id(),
+            bank.bank_id()
+        );
+        assert_eq!(leader_state.bank_slot(), Some(4));
+        assert_eq!(leader_state.atomic_batches_enabled(), !fast_leader_handover);
         let (announced_bank, (message, _)) = entry_receiver.try_recv().unwrap();
         assert_eq!(announced_bank.bank_id(), bank.bank_id());
         assert!(matches!(message, RecorderMessage::SlotStart));
@@ -1906,7 +2002,7 @@ mod tests {
             mut ctx, root_bank, ..
         } = fixture;
 
-        create_and_insert_leader_bank(1, root_bank.clone(), 0, &mut ctx).unwrap();
+        create_and_insert_leader_bank(1, root_bank.clone(), 0, true, &mut ctx).unwrap();
         assert!(ctx.poh_recorder.read().unwrap().has_bank());
         assert!(ctx.bank_forks.read().unwrap().get(1).is_some());
 
@@ -1936,7 +2032,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(1))
                 .unwrap();
         });
-        create_and_insert_leader_bank(1, root_bank, 0, &mut ctx).unwrap();
+        create_and_insert_leader_bank(1, root_bank, 0, true, &mut ctx).unwrap();
         assert!(ctx.poh_recorder.read().unwrap().has_bank());
         assert!(ctx.bank_forks.read().unwrap().get(1).is_some());
 
@@ -1970,7 +2066,7 @@ mod tests {
         let parent_bank = ctx.bank_forks.read().unwrap().get(1).unwrap();
         drop(entry_receiver);
 
-        let err = create_and_insert_leader_bank(2, parent_bank, 0, &mut ctx).unwrap_err();
+        let err = create_and_insert_leader_bank(2, parent_bank, 0, true, &mut ctx).unwrap_err();
         assert!(matches!(
             err,
             StartLeaderError::PohRecorder(PohRecorderError::SendError(_))
@@ -1993,13 +2089,14 @@ mod tests {
         } = fixture;
         *ctx.highest_parent_ready.write().unwrap() = (2, Block::new_unique(0));
 
-        create_and_insert_leader_bank(1, root_bank, 0, &mut ctx).unwrap();
+        create_and_insert_leader_bank(1, root_bank, 0, true, &mut ctx).unwrap();
         let bank_id = ctx.poh_recorder.read().unwrap().bank().unwrap().bank_id();
         record_sender
             .try_send(Record::new(
                 Hash::new_unique(),
                 vec![versioned_transfer(1)],
                 bank_id,
+                true,
             ))
             .unwrap();
 
@@ -2025,15 +2122,20 @@ mod tests {
 
     #[test]
     fn test_sad_leader_handover_same_parent_slot() {
-        test_sad_leader_handover(1);
+        test_sad_leader_handover(1, false);
     }
 
     #[test]
     fn test_sad_leader_handover_different_parent_slot() {
-        test_sad_leader_handover(3);
+        test_sad_leader_handover(3, false);
     }
 
-    fn test_sad_leader_handover(optimistic_parent_slot: Slot) {
+    #[test]
+    fn test_sad_leader_handover_expired_parent_ready() {
+        test_sad_leader_handover(1, true);
+    }
+
+    fn test_sad_leader_handover(optimistic_parent_slot: Slot, expired_parent_ready: bool) {
         let my_pubkey = Pubkey::new_unique();
         let fixture = TestFixture::new(my_pubkey, my_pubkey, Some(BlockId::new_unique()), (4, 7));
         let TestFixture {
@@ -2062,6 +2164,7 @@ mod tests {
         let optimistic_parent_bank_id = optimistic_parent.bank_id();
         let optimistic_parent_blockhash = optimistic_parent.last_blockhash();
 
+        let shared_leader_state = ctx.poh_recorder.read().unwrap().shared_leader_state();
         let (entry_notification_sender, entry_notification_receiver) = bounded(1);
         let (transaction_status_sender, purge_response_thread) =
             transaction_history_purge_responder();
@@ -2076,7 +2179,11 @@ mod tests {
         );
 
         let leader_slot = 4;
-        create_and_insert_leader_bank(leader_slot, optimistic_parent, 0, &mut ctx).unwrap();
+        create_and_insert_leader_bank(leader_slot, optimistic_parent, 0, false, &mut ctx).unwrap();
+        ctx.bank_forks_controller = Arc::new(TestBankForksController {
+            bank_forks: bank_forks.clone(),
+            shared_leader_state: Some(shared_leader_state.clone()),
+        });
         let optimistic_bank = ctx.poh_recorder.read().unwrap().bank().unwrap();
         let optimistic_bank_id = optimistic_bank.bank_id();
         const ENTRY_BYTES_CONSUMED_BEFORE_HANDOVER: u64 = 1_024;
@@ -2088,14 +2195,25 @@ mod tests {
             ctx.poh_recorder.read().unwrap().start_bank_id(),
             optimistic_parent_bank_id
         );
+        let optimistic_leader_state = shared_leader_state.load();
 
         let accumulated_tx = versioned_transfer(1);
         let drained_tx = versioned_transfer(2);
+        let protected_txs = vec![versioned_transfer(3), versioned_transfer(4)];
         record_sender
             .try_send(Record::new(
                 Hash::new_unique(),
                 vec![drained_tx.clone()],
                 optimistic_bank_id,
+                true,
+            ))
+            .unwrap();
+        record_sender
+            .try_send(Record::new(
+                Hash::new_unique(),
+                protected_txs.clone(),
+                optimistic_bank_id,
+                false,
             ))
             .unwrap();
 
@@ -2120,7 +2238,11 @@ mod tests {
         assert_ne!(optimistic_parent_bank_id, new_parent_bank_id);
         assert_ne!(optimistic_parent_blockhash, new_parent.last_blockhash());
 
-        let parent_ready_started_at = Instant::now();
+        let parent_ready_started_at = if expired_parent_ready {
+            Instant::now() - Duration::from_secs(60)
+        } else {
+            Instant::now()
+        };
         let parent_ready = LeaderWindowInfo {
             start_slot: leader_slot,
             end_slot: 7,
@@ -2130,7 +2252,7 @@ mod tests {
             },
             block_timer: parent_ready_started_at,
         };
-        let new_bank = handle_parent_ready(
+        let result = handle_parent_ready(
             &mut ctx,
             &mut SlotMetrics::new(leader_slot, true),
             parent_ready,
@@ -2138,25 +2260,59 @@ mod tests {
                 slot: optimistic_parent_slot,
                 block_id: optimistic_parent_block_id,
             },
-            vec![accumulated_tx.clone()],
+            AccumulatedTxs {
+                recorded: vec![accumulated_tx.clone()],
+                reschedulable: vec![true],
+            },
             &mut Instant::now(),
-        )
-        .unwrap()
-        .expect("sad handover should recreate the leader bank");
-
+        );
+        // Non-reschedulable records are not rescheduled, but their history is still purged.
         let (purge_slot, purge_source, purge_input) = purge_response_thread.join().unwrap();
         assert_eq!(purge_slot, leader_slot);
         assert_eq!(purge_source, TransactionHistoryPurgeSource::LeaderWindow);
         let TransactionHistoryPurgeInput::Leader(purge_transactions) = purge_input else {
             panic!("expected leader transactions in purge request");
         };
+        let mut expected_purge_transactions = vec![accumulated_tx.clone(), drained_tx.clone()];
+        expected_purge_transactions.extend(protected_txs);
         assert_eq!(
             purge_transactions.as_slice(),
-            &[accumulated_tx.clone(), drained_tx.clone()]
+            expected_purge_transactions.as_slice()
         );
+
+        let old_bank = optimistic_leader_state.working_bank().unwrap();
+        assert_eq!(old_bank.bank_id(), optimistic_bank_id);
+        assert!(old_bank.try_enter_transaction_execution().is_none());
+        if expired_parent_ready {
+            assert!(matches!(
+                result,
+                Err(PohRecorderError::ResetBankError(_, _))
+            ));
+            let leader_state = shared_leader_state.load();
+            assert!(leader_state.working_bank().is_none());
+            assert_eq!(leader_state.bank_slot(), None);
+            assert!(leader_state.atomic_batches_enabled());
+            assert!(!ctx.poh_recorder.read().unwrap().has_bank());
+            assert!(ctx.bank_forks.read().unwrap().get(leader_slot).is_none());
+            assert!(ctx.record_receiver.is_shutdown());
+            assert!(ctx.record_receiver.is_safe_to_restart());
+            return;
+        }
+        let new_bank = result
+            .unwrap()
+            .expect("sad handover should recreate the leader bank");
 
         assert_eq!(new_bank.slot(), leader_slot);
         assert_eq!(new_bank.parent_slot(), new_parent_slot);
+        assert!(!optimistic_leader_state.atomic_batches_enabled());
+        assert!(
+            ctx.poh_recorder
+                .read()
+                .unwrap()
+                .shared_leader_state()
+                .load()
+                .atomic_batches_enabled()
+        );
         assert_eq!(
             new_bank.entry_bytes_budget().consumed(),
             ENTRY_BYTES_CONSUMED_BEFORE_HANDOVER

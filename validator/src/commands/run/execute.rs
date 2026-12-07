@@ -15,10 +15,11 @@ use {
             FromClapArgMatches,
             run::{
                 args::{self, RunArgs},
-                storage,
+                storage, tip_router,
             },
         },
         ledger_lockfile, lock_ledger,
+        shred_receiver_addresses::parse_shred_receiver_addresses,
     },
     agave_votor::vote_history_storage,
     agave_votor_transport::MAX_ENDPOINTS,
@@ -62,6 +63,7 @@ use {
         collections::HashSet,
         env,
         fs::File,
+        io,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
         path::PathBuf,
@@ -437,6 +439,21 @@ pub fn execute(
         );
     }
 
+    let mut extra_bank_notification_senders = Vec::new();
+    let tip_router_service_setup =
+        tip_router::setup(matches, &mut extra_bank_notification_senders)?;
+
+    let parse_receiver_addresses = |arg: &str| {
+        parse_shred_receiver_addresses(matches.values_of(arg).into_iter().flatten())
+            .map(|addresses| Arc::new(ArcSwap::from_pointee(addresses)))
+            .map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{arg} invalid: {err}"))
+            })
+    };
+    let shred_receiver_addresses = parse_receiver_addresses("shred_receiver_address")?;
+    let shred_retransmit_receiver_addresses =
+        parse_receiver_addresses("shred_retransmit_receiver_address")?;
+
     let mut validator_config = ValidatorConfig {
         log_config,
         require_vote_history: !matches.is_present("do_not_require_vote_history"),
@@ -551,6 +568,11 @@ pub fn execute(
             "snapshot_packager_niceness_adj",
             i8
         ),
+        // jito config
+        shred_receiver_addresses,
+        shred_retransmit_receiver_addresses,
+        multicast_receiver_address: Arc::new(ArcSwap::from_pointee(None)),
+        disable_multicast_shred_check: matches.is_present("disable_multicast_shred_check"),
     };
 
     storage::prepare(
@@ -696,6 +718,7 @@ pub fn execute(
     // the one pushed by bootstrap.
     node.info.hot_swap_pubkey(identity_keypair.pubkey());
 
+    let tip_router_exit = exit.clone();
     let validator = Validator::new_with_exit(
         node,
         identity_keypair,
@@ -710,17 +733,31 @@ pub fn execute(
         tpu_config,
         admin_service_post_init,
         xdp_transmit_setup,
+        extra_bank_notification_senders,
         exit,
     )
     .map_err(|err| format!("{err:?}"))?;
 
-    if let Some(filename) = init_complete_file {
-        File::create(filename).map_err(|err| format!("unable to create {filename}: {err}"))?;
+    let tip_router_service = match tip_router::start(tip_router_service_setup, tip_router_exit) {
+        Ok(service) => service,
+        Err(err) => {
+            validator.close();
+            return Err(err);
+        }
+    };
+    if let Some(filename) = init_complete_file
+        && let Err(err) = File::create(filename)
+    {
+        validator.close();
+        tip_router::join(tip_router_service);
+        return Err(format!("unable to create {filename}: {err}").into());
     }
     info!("Validator initialized");
-    validator.listen_for_signals()?;
+    let listen_result = validator.listen_for_signals();
     validator.close();
+    tip_router::join(tip_router_service);
     info!("Validator exiting");
+    listen_result?;
 
     Ok(())
 }

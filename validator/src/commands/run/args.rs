@@ -2,7 +2,7 @@ use {
     crate::{
         bootstrap::RpcBootstrapConfig,
         cli::{DefaultArgs, hash_validator, port_range_validator, port_validator},
-        commands::{FromClapArgMatches, Result},
+        commands::{FromClapArgMatches, Result, shred},
     },
     clap::{App, Arg, ArgMatches, values_t},
     solana_clap_utils::{
@@ -610,6 +610,13 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("IP address to bind the validator ports to"),
     )
     .arg(
+        Arg::with_name("advertised_ip")
+            .long("gossip-host")
+            .alias("advertised-ip")
+            .takes_value(true)
+            .hidden(hidden_unless_forced()),
+    )
+    .arg(
         Arg::with_name("rpc_bind_address")
             .long("rpc-bind-address")
             .value_name("HOST")
@@ -770,6 +777,18 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(|s| is_within_range(s, 1..))
             .help(DefaultSchedulerPool::cli_message()),
     )
+    .arg(shred::shred_receiver_address())
+    .arg(shred::shred_retransmit_receiver_address())
+    .arg(
+        Arg::with_name("disable_multicast_shred_check")
+            .long("disable-multicast-shred-check")
+            .takes_value(false)
+            .help(
+                "Disables the background service that automatically detects multicast \
+                 infrastructure and adds the cluster multicast shred address when the route \
+                 exists and the address is not already added.",
+            ),
+    )
     .arg(
         Arg::with_name("execution_arenas")
             .long("experimental-execution-arenas")
@@ -788,6 +807,7 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
     .args(&snapshot_config::args(default_args))
     .args(&tpu_config::args(default_args))
     .args(&xdp_config::args())
+    .args(&super::tip_router::args())
 }
 
 fn validators_set(
