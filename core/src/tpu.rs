@@ -123,6 +123,7 @@ impl Tpu {
         scheduler_bindings: Option<(PathBuf, mpsc::Sender<BankingControlMsg>)>,
         cancel: CancellationToken,
         votor_event_sender: VotorEventSender,
+        shred_receivers: solana_turbine::ShredReceivers,
     ) -> Self {
         let TpuSockets {
             broadcast: broadcast_sockets,
@@ -281,6 +282,7 @@ impl Tpu {
             shred_version,
             turbine_xdp_sender,
             votor_event_sender,
+            shred_receivers,
         );
 
         let mut key_notifiers = key_notifiers.write().unwrap();

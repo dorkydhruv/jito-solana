@@ -1,10 +1,12 @@
 use {
+    crate::shred_receiver_addresses::parse_shred_receiver_addresses,
     agave_event_system::stream_policy::StreamPolicy,
     agave_votor::{
         event::VotorEvent, vote_history::VoteHistory, vote_history_storage::VoteHistoryStorage,
     },
+    arc_swap::ArcSwap,
     crossbeam_channel::Sender,
-    jsonrpc_core::{BoxFuture, ErrorCode, MetaIoHandler, Metadata, Result},
+    jsonrpc_core::{BoxFuture, Error, ErrorCode, MetaIoHandler, Metadata, Result},
     jsonrpc_core_client::{RpcError, transports::ipc},
     jsonrpc_derive::rpc,
     jsonrpc_ipc_server::{
@@ -33,6 +35,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::{bank::VATHealthError, snapshot_controller::SnapshotController},
     solana_signer::Signer,
+    solana_turbine::ShredReceiverAddresses,
     solana_validator_exit::Exit,
     std::{
         collections::{HashMap, HashSet},
@@ -328,6 +331,16 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "blockstorePurge")]
     fn blockstore_purge(&self, meta: Self::Metadata, maximum_purge_slot: Slot) -> Result<()>;
+
+    #[rpc(meta, name = "setShredReceiverAddress")]
+    fn set_shred_receiver_address(&self, meta: Self::Metadata, addr: String) -> Result<()>;
+
+    #[rpc(meta, name = "setShredRetransmitReceiverAddress")]
+    fn set_shred_retransmit_receiver_address(
+        &self,
+        meta: Self::Metadata,
+        addr: String,
+    ) -> Result<()>;
 }
 
 pub struct AdminRpcImpl;
@@ -953,9 +966,43 @@ impl AdminRpc for AdminRpcImpl {
                 })
         })
     }
+
+    fn set_shred_receiver_address(&self, meta: Self::Metadata, addr: String) -> Result<()> {
+        AdminRpcImpl::set_shred_receiver_addresses(meta, &addr, "shred receiver", |post_init| {
+            &post_init.shred_receiver_addresses
+        })
+    }
+
+    fn set_shred_retransmit_receiver_address(
+        &self,
+        meta: Self::Metadata,
+        addr: String,
+    ) -> Result<()> {
+        AdminRpcImpl::set_shred_receiver_addresses(
+            meta,
+            &addr,
+            "shred retransmit receiver",
+            |post_init| &post_init.shred_retransmit_receiver_addresses,
+        )
+    }
 }
 
 impl AdminRpcImpl {
+    fn set_shred_receiver_addresses(
+        meta: AdminRpcRequestMetadata,
+        addr: &str,
+        kind: &str,
+        target: fn(&AdminRpcRequestMetadataPostInit) -> &ArcSwap<ShredReceiverAddresses>,
+    ) -> Result<()> {
+        let addresses = parse_shred_receiver_addresses([addr]).map_err(|err| {
+            Error::invalid_params(format!("invalid {kind} address for {addr}. Err: {err}"))
+        })?;
+        meta.with_post_init(|post_init| {
+            target(post_init).store(Arc::new(addresses));
+            Ok(())
+        })
+    }
+
     fn add_authorized_voter_keypair(
         meta: AdminRpcRequestMetadata,
         authorized_voter: Keypair,
@@ -1306,6 +1353,8 @@ mod tests {
                     snapshot_controller,
                     blockstore,
                     votor_event_sender,
+                    shred_receiver_addresses: Arc::default(),
+                    shred_retransmit_receiver_addresses: Arc::default(),
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 block_user_agent_override: Arc::default(),

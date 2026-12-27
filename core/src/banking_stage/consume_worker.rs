@@ -186,7 +186,7 @@ pub(crate) mod external {
             committer::CommitTransactionDetails,
             scheduler_messages::MaxAge,
             transaction_scheduler::receive_and_buffer::{
-                PacketHandlingError, translate_to_runtime_view,
+                PacketHandlingError, contains_blacklisted_account, translate_to_runtime_view,
             },
         },
         agave_scheduler_bindings::{
@@ -200,12 +200,15 @@ pub(crate) mod external {
             transaction_ptr::{TransactionPtr, TransactionPtrBatch},
         },
         agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
+        ahash::HashSet,
         arrayvec::ArrayVec,
         solana_accounts_db::account_locks::TransactionAccountLockLimits,
         solana_cost_model::cost_model::CostModel,
+        solana_pubkey::Pubkey,
         solana_runtime::bank::Bank,
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
-        std::num::NonZeroUsize,
+        solana_svm_transaction::svm_message::SVMMessage,
+        std::{num::NonZeroUsize, sync::Arc},
     };
 
     #[derive(Debug, Error)]
@@ -223,6 +226,7 @@ pub(crate) mod external {
 
         shared_leader_state: SharedLeaderState,
         metrics: Arc<ConsumeWorkerMetrics>,
+        blacklisted_accounts: Arc<HashSet<Pubkey>>,
     }
 
     type Tx = RuntimeTransaction<ResolvedTransactionView<TransactionPtr>>;
@@ -240,6 +244,7 @@ pub(crate) mod external {
             transaction_consumer: Consumer,
             allocator: rts_alloc::Allocator,
             shared_leader_state: SharedLeaderState,
+            blacklisted_accounts: Arc<HashSet<Pubkey>>,
         ) -> Self {
             Self {
                 exit,
@@ -247,6 +252,7 @@ pub(crate) mod external {
                 allocator,
                 shared_leader_state,
                 metrics: Arc::new(ConsumeWorkerMetrics::new()),
+                blacklisted_accounts,
             }
         }
 
@@ -367,6 +373,18 @@ pub(crate) mod external {
                     )
                     .map(|response| (true, response));
             };
+            if !simulate
+                && (message.flags & execution_message_flags::ALL_OR_NOTHING != 0)
+                && !leader_state.atomic_batches_enabled()
+            {
+                return self
+                    .return_not_included_with_reason(
+                        message,
+                        not_included_reasons::BANK_NOT_AVAILABLE,
+                        0,
+                    )
+                    .map(|response| (true, response));
+            }
 
             let bank = leader_state
                 .working_bank()
@@ -390,7 +408,7 @@ pub(crate) mod external {
                 )
             };
             let (translation_results, transactions, max_ages) =
-                Self::translate_transaction_batch(&batch, bank);
+                self.translate_transaction_batch(&batch, bank);
 
             // Enforce all or nothing on translation_results.
             let execution_flags = ExecutionFlags {
@@ -566,6 +584,7 @@ pub(crate) mod external {
 
         /// Translate batch of transactions into usable
         fn translate_transaction_batch(
+            &self,
             batch: &TransactionPtrBatch,
             bank: &Bank,
         ) -> (
@@ -583,6 +602,7 @@ pub(crate) mod external {
                     transaction_ptr,
                     bank,
                     transaction_account_lock_limits,
+                    &self.blacklisted_accounts,
                 ) {
                     Ok((tx, max_age)) => {
                         transactions.push(tx);
@@ -600,18 +620,25 @@ pub(crate) mod external {
             transaction_ptr: TransactionPtr,
             bank: &Bank,
             transaction_account_lock_limits: TransactionAccountLockLimits,
+            blacklisted_accounts: &HashSet<Pubkey>,
         ) -> Result<(Tx, MaxAge), PacketHandlingError> {
-            translate_to_runtime_view(transaction_ptr, bank, transaction_account_lock_limits).map(
-                |(view, deactivation_slot)| {
-                    (
+            translate_to_runtime_view(transaction_ptr, bank, transaction_account_lock_limits)
+                .and_then(|(view, deactivation_slot)| {
+                    if contains_blacklisted_account(
+                        view.account_keys().iter(),
+                        blacklisted_accounts,
+                    ) {
+                        return Err(PacketHandlingError::FilterKey);
+                    }
+
+                    Ok((
                         view,
                         MaxAge {
                             sanitized_epoch: bank.epoch(),
                             alt_invalidation_slot: deactivation_slot,
                         },
-                    )
-                },
-            )
+                    ))
+                })
         }
 
         /// Returns `true` if a message is valid and can be processed.
@@ -745,13 +772,13 @@ pub(crate) mod external {
                 record_channels::{RecordReceiver, record_channels},
                 transaction_recorder::TransactionRecorder,
             },
-            solana_pubkey::Pubkey,
-            solana_runtime::bank_forks::BankForks,
+            solana_runtime::{bank_forks::BankForks, genesis_utils},
             solana_signer::Signer,
             solana_system_transaction::transfer,
             solana_transaction::TransactionError,
             std::{
                 assert_matches,
+                ptr::NonNull,
                 sync::{RwLock, atomic::AtomicBool},
             },
             test_case::test_case,
@@ -954,6 +981,7 @@ pub(crate) mod external {
                 consumer,
                 agave_worker.allocator,
                 shared_leader_state.clone(),
+                Arc::new(ahash::HashSet::default()),
             );
 
             ExternalTestFrame {
@@ -1240,6 +1268,45 @@ pub(crate) mod external {
             );
         }
 
+        #[test_case(true; "test_translate_transaction_blacklisted_account")]
+        #[test_case(false; "test_translate_transaction_non_blacklisted_account")]
+        fn test_translate_transaction_filter_keys(blacklisted: bool) {
+            let genesis = genesis_utils::create_genesis_config(1_000_000_000);
+            let bank = Bank::new_for_tests(&genesis.genesis_config);
+            let recipient = Pubkey::new_unique();
+            let tx = transfer(
+                &solana_keypair::Keypair::new(),
+                &recipient,
+                1,
+                bank.confirmed_last_blockhash(),
+            );
+            let serialized_tx = wincode::serialize(&tx).unwrap();
+            let transaction_ptr = unsafe {
+                TransactionPtr::from_raw_parts(
+                    NonNull::new(serialized_tx.as_ptr().cast_mut()).unwrap(),
+                    serialized_tx.len(),
+                )
+            };
+            let blacklisted_accounts = if blacklisted {
+                HashSet::from_iter([recipient])
+            } else {
+                HashSet::default()
+            };
+
+            let result = ExternalWorker::translate_transaction(
+                transaction_ptr,
+                &bank,
+                bank.get_transaction_account_lock_limits(),
+                &blacklisted_accounts,
+            );
+
+            if blacklisted {
+                assert!(matches!(result, Err(PacketHandlingError::FilterKey)));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+
         #[test]
         fn test_run_invalid_message() {
             let mut test_frame = setup_external_test_frame();
@@ -1515,6 +1582,7 @@ pub(crate) mod external {
                 ),
                 agave_session.allocator,
                 test_frame.shared_leader_state.clone(),
+                Arc::new(ahash::HashSet::default()),
             );
 
             client_session
@@ -1571,6 +1639,7 @@ pub(crate) mod external {
                     ),
                     rts_alloc::Allocator::join_from_existing(&test_frame.allocator).unwrap(),
                     test_frame.shared_leader_state.clone(),
+                    Arc::new(ahash::HashSet::default()),
                 )
             };
             let mut first_worker = make_worker();

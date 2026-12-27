@@ -17,6 +17,7 @@ use {
         resolved_transaction_view::ResolvedTransactionView,
         transaction_version::TransactionVersion, transaction_view::SanitizedTransactionView,
     },
+    ahash::HashSet as AHashSet,
     core::time::Duration,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
     solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
@@ -88,6 +89,16 @@ pub(crate) struct PrecheckedTransaction {
 }
 
 pub(crate) type PrecheckResult = Result<PrecheckedTransaction, IngressCheckError>;
+
+pub(crate) fn contains_blacklisted_account<'a>(
+    account_keys: impl IntoIterator<Item = &'a Pubkey>,
+    filter_keys: &AHashSet<Pubkey>,
+) -> bool {
+    !filter_keys.is_empty()
+        && account_keys
+            .into_iter()
+            .any(|key| filter_keys.contains(key))
+}
 
 pub(crate) fn precheck_transaction(
     bytes: Bytes,

@@ -34,7 +34,7 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_net_utils::SocketAddrSpace,
     solana_poh_config::PohConfig,
-    solana_program_binaries::core_bpf_programs,
+    solana_program_binaries::{core_bpf_programs, spl_programs},
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_rpc_client::rpc_client::RpcClient,
@@ -205,6 +205,9 @@ impl LocalCluster {
             config
                 .additional_accounts
                 .push(core_program_account.clone());
+        }
+        for program_account in spl_programs(&Rent::default()) {
+            config.additional_accounts.push(program_account);
         }
 
         // Mint used to fund validator identities for non-genesis accounts.

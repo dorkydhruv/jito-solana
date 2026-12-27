@@ -223,6 +223,7 @@ impl Tvu {
         slot_status_notifier: Option<SlotStatusNotifier>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        shred_receivers: solana_turbine::ShredReceivers,
     ) -> Result<Self, String> {
         let migration_status = bank_forks.read().unwrap().migration_status();
 
@@ -368,6 +369,7 @@ impl Tvu {
             rpc_subscriptions.clone(),
             slot_status_notifier.clone(),
             tvu_config.turbine_xdp_sender,
+            shred_receivers,
         );
 
         let shred_sigverify = solana_turbine::sigverify_shreds::spawn_shred_sigverify(
@@ -768,6 +770,7 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            solana_turbine::ShredReceivers::default(),
         )
         .expect("assume success");
         // Blockstore intentionally works without a first-shred consumer, so deleting TVU's
